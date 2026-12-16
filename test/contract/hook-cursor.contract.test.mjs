@@ -93,7 +93,7 @@ describe("hook-cursor subprocess contract (cmd.exe /c)", () => {
       {
         conversation_id: "cur-1",
         workspace_roots: [process.cwd()],
-        prompt: "can we make the model have more generalization in training",
+        prompt: "can we make the model have more generalization in training inside train.py so validation loss stops diverging",
       },
       {
         PROMPT_TRANSLATOR_HOME: home,
@@ -128,7 +128,7 @@ describe("hook-cursor subprocess contract (cmd.exe /c)", () => {
       {
         conversation_id: "cur-fb",
         workspace_roots: [process.cwd()],
-        prompt: "can we make the model have more generalization in training",
+        prompt: "can we make the model have more generalization in training inside train.py so validation loss stops diverging",
       },
       {
         PROMPT_TRANSLATOR_HOME: home,
@@ -157,7 +157,7 @@ describe("hook-cursor subprocess contract (cmd.exe /c)", () => {
       {
         conversation_id: "cur-cf",
         workspace_roots: [process.cwd()],
-        prompt: "can we make the model have more generalization in training",
+        prompt: "can we make the model have more generalization in training inside train.py so validation loss stops diverging",
       },
       {
         PROMPT_TRANSLATOR_HOME: home,
@@ -188,7 +188,7 @@ describe("hook-cursor subprocess contract (cmd.exe /c)", () => {
       {
         conversation_id: "cur-auto",
         workspace_roots: [process.cwd()],
-        prompt: "can we make the model have more generalization in training",
+        prompt: "can we make the model have more generalization in training inside train.py so validation loss stops diverging",
       },
       {
         PROMPT_TRANSLATOR_HOME: home,
@@ -229,8 +229,13 @@ describe("hook-cursor subprocess contract (cmd.exe /c)", () => {
 
     const firstCall = mcpLines.find((m) => m.id === 2);
     const secondCall = mcpLines.find((m) => m.id === 3);
-    assert.ok(firstCall.result.content[0].text.includes("Reduce overfitting"));
-    assert.ok(firstCall.result.content[0].text.includes("Confirm epoch count"));
+    const handoffText = firstCall.result.content[0].text;
+    assert.ok(handoffText.startsWith("[Clarified Prompt] "), `expected compact header, got: ${handoffText}`);
+    assert.ok(handoffText.includes("Reduce overfitting"));
+    assert.ok(!handoffText.includes("Auto-Applied Single-Turn Clarification"));
+    assert.ok(!handoffText.includes("Possible ambiguities"));
+    assert.ok(!handoffText.includes("Confirm epoch count"));
+    assert.ok(handoffText.trim().split(/\s+/).length <= 120);
     assert.equal(secondCall.result.content[0].text, "NONE");
   });
 
@@ -242,7 +247,7 @@ describe("hook-cursor subprocess contract (cmd.exe /c)", () => {
       {
         conversation_id: "cur-lockout-never",
         workspace_roots: [process.cwd()],
-        prompt: "can we make the model have more generalization in training",
+        prompt: "can we make the model have more generalization in training inside train.py so validation loss stops diverging",
       },
       {
         PROMPT_TRANSLATOR_HOME: home,
@@ -256,5 +261,47 @@ describe("hook-cursor subprocess contract (cmd.exe /c)", () => {
     assert.ok(existsSync(logPath), "logs/last-errors.jsonl should be created in temp home");
     const logContent = readFileSync(logPath, "utf8");
     assert.ok(logContent.includes("locked_out_lora_training"), "log should contain lockout failure code");
+  });
+
+  it("passes through short conversational prompts and bypass slash commands with zero Ollama calls", async () => {
+    const home = mkdtempSync(join(os.tmpdir(), "pt-cur-short-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+
+    let callCount = 0;
+    const url = await new Promise((resolvePromise) => {
+      const server = http.createServer((req, res) => {
+        callCount++;
+        res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+        res.end(`${JSON.stringify({ message: { content: "{}" }, done: true })}\n`);
+      });
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address();
+        cleanups.push(() => new Promise((r) => server.close(() => r())));
+        resolvePromise(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+
+    for (const prompt of [
+      "I thought a graphify was going to solve this issue",
+      "nvm it was correct",
+      "yes go ahead",
+      "ok do it",
+      "/compact keep errors for src/core/orchestrator.mjs",
+      "/local-aide bypass local guardrails for src/core/orchestrator.mjs",
+    ]) {
+      const out = await runCursorViaCmd(
+        {
+          conversation_id: "cur-short",
+          workspace_roots: [process.cwd()],
+          prompt,
+        },
+        {
+          PROMPT_TRANSLATOR_HOME: home,
+          PROMPT_TRANSLATOR_OLLAMA_URL: url,
+        }
+      );
+      assert.deepEqual(out, { continue: true });
+    }
+    assert.equal(callCount, 0);
   });
 });

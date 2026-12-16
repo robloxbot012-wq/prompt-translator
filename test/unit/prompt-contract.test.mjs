@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  AUTO_APPLY_MAX_OUTPUT_WORDS,
   buildOllamaChatRequest,
+  formatAutoAppliedInstruction,
   validateAndRepairTranslation,
 } from "../../src/core/prompt-contract.mjs";
 import { parsePrompt } from "../../src/core/prompt-parser.mjs";
@@ -183,16 +185,54 @@ describe("prompt-contract", () => {
     assert.equal(forcedReview.translation.needsUserReview, true);
   });
 
-  it("sets performance budget options num_ctx=4096 and num_predict=512", () => {
-    const parsed = parsePrompt("make training generalize better");
-    const req = buildOllamaChatRequest({
-      parsedPrompt: parsed,
+  it("scales num_predict and num_ctx dynamically with prompt length", () => {
+    const shortParsed = parsePrompt("make training generalize better");
+    const shortReq = buildOllamaChatRequest({
+      parsedPrompt: shortParsed,
       workspaceContext: null,
       model: "qwen4-35b-a3b:iq4xs",
     });
 
-    assert.equal(req.options.num_ctx, 4096);
-    assert.equal(req.options.num_predict, 512);
+    assert.equal(shortReq.options.num_ctx, 4096);
+    assert.equal(shortReq.options.num_predict, 1024);
+
+    const longParsed = parsePrompt("fix the login flow and dashboard scrolling ".repeat(20));
+    const longReq = buildOllamaChatRequest({
+      parsedPrompt: longParsed,
+      workspaceContext: null,
+      model: "qwen4-35b-a3b:iq4xs",
+    });
+
+    assert.equal(longReq.options.num_ctx, 6144);
+    assert.ok(longReq.options.num_predict > 1024 && longReq.options.num_predict <= 2048);
+  });
+
+  it("parses fenced JSON with trailing commas and recovers when truncated after rewrittenPrompt", () => {
+    const parsed = parsePrompt("make training generalize better");
+    const withTrailingComma =
+      'Sure, here is the JSON:\n```json\n{\n  "needsTranslation": true,\n  "needsUserReview": false,\n  "reviewReason": "Clear rewrite",\n  "style": "concise",\n  "rewrittenPrompt": "Reduce overfitting (prevent memorizing training data).",\n  "introducedTerms": [],\n  "ambiguities": [],\n}\n```';
+    const commaRes = validateAndRepairTranslation(withTrailingComma, parsed, null);
+    assert.equal(commaRes.ok, true);
+    assert.ok(commaRes.translation.rewrittenPrompt.includes("Reduce overfitting"));
+
+    const truncatedAfterRewrite =
+      '{"needsTranslation":true,"needsUserReview":false,"reviewReason":"Clear rewrite","style":"concise","rewrittenPrompt":"Reduce overfitting (prevent memorizing training data).","introducedTerms":[{"term":"overfitting","explana';
+    const recovered = validateAndRepairTranslation(truncatedAfterRewrite, parsed, null, {
+      doneReason: "length",
+    });
+    assert.equal(recovered.ok, true);
+    assert.equal(
+      recovered.translation.rewrittenPrompt,
+      "Reduce overfitting (prevent memorizing training data)."
+    );
+
+    const truncatedInsideRewrite =
+      '{"needsTranslation":true,"needsUserReview":false,"style":"concise","rewrittenPrompt":"Reduce overfitting (prevent memoriz';
+    const rejected = validateAndRepairTranslation(truncatedInsideRewrite, parsed, null, {
+      doneReason: "length",
+    });
+    assert.equal(rejected.ok, false);
+    assert.ok(rejected.reason.includes("done_reason=length"));
   });
 
   it("rejects refusals and invalid JSON", () => {
@@ -211,5 +251,34 @@ describe("prompt-contract", () => {
       ).ok,
       false
     );
+  });
+
+  it("formats compact 1-line [Clarified Prompt] header, strips ambiguities, and caps <= 120 words", () => {
+    assert.equal(AUTO_APPLY_MAX_OUTPUT_WORDS, 120);
+
+    const simple = formatAutoAppliedInstruction("Reduce overfitting in train.py.");
+    assert.equal(simple, "[Clarified Prompt] Reduce overfitting in train.py.");
+    // Idempotent when already prefixed
+    assert.equal(formatAutoAppliedInstruction(simple), simple);
+
+    const legacy = [
+      "[Prompt Translator | Auto-Applied Single-Turn Clarification]",
+      "Treat this clarified technical interpretation as the authoritative meaning of the user's immediately preceding message and execute directly without pausing to ask for prompt approval:",
+      "",
+      "Add exponential backoff to src/adapters/ollama-client.mjs.",
+      "",
+      "Possible ambiguities noted by local translator (handle sensibly or ask only if truly blocking):",
+      "- Confirm max retry count",
+    ].join("\n");
+    const cleaned = formatAutoAppliedInstruction(legacy);
+    assert.equal(cleaned, "[Clarified Prompt] Add exponential backoff to src/adapters/ollama-client.mjs.");
+    assert.ok(!cleaned.includes("Auto-Applied"));
+    assert.ok(!cleaned.includes("Possible ambiguities"));
+    assert.ok(!cleaned.includes("Confirm max retry count"));
+
+    const longProse = Array.from({ length: 160 }, (_, i) => `token${i + 1}`).join(" ");
+    const capped = formatAutoAppliedInstruction(longProse);
+    assert.ok(capped.startsWith("[Clarified Prompt] "));
+    assert.ok(capped.trim().split(/\s+/).length <= 120);
   });
 });

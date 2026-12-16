@@ -1,10 +1,74 @@
 import { buildAntigravityFallback, buildCursorFallbackWrapper, buildFallbackMarkerId } from "./fallback-prompt.mjs";
 import { evaluateGate } from "./gate.mjs";
 import { parsePrompt } from "./prompt-parser.mjs";
-import { buildOllamaChatRequest, formatWorkspaceContextSummary, validateAndRepairTranslation } from "./prompt-contract.mjs";
+import {
+  buildOllamaChatRequest,
+  formatAutoAppliedInstruction,
+  formatWorkspaceContextSummary,
+  validateAndRepairTranslation,
+} from "./prompt-contract.mjs";
 import { renderAutoApplyPreview, renderCursorFallbackMessage, renderPausePreview } from "./renderer.mjs";
 import { normalizeExact } from "./similarity.mjs";
 import { SCHEMA_VERSION, sha256Tag } from "./types.mjs";
+
+export const DEFAULT_DEDUP_TTL_MS = 30 * 60 * 1000;
+export const SHORT_CONVERSATIONAL_MAX_WORDS = 14;
+
+const BYPASS_SLASH_PREFIX_RE =
+  /^\s*(\/(?:compact|summarize|clear|nocompact|raw|bro|local-aide))(?=$|[\s,:;!?])/i;
+
+const EXTRA_FILE_PATH_RE =
+  /(?:^|[\s(\["'`])[A-Za-z0-9_.-]+\.(?:mdc|vue|svelte|rb|php|kt|kts|swift|bat|psm1|proto|graphql|prisma|tf|tfvars|ipynb|csproj|sln|cmake)(?::\d+(?:-\d+)?)?(?=$|[\s,.;:!?)\]`"'])/i;
+
+const STACK_TRACE_PATTERNS = [
+  /^\s*at\s+(?:[^\r\n(]+\s+\()?[^\s)]+:\d+(?::\d+)?\)?/m,
+  /\bin\s+\S+:line\s+\d+/i,
+  /Traceback\s*\(most recent call last\)/i,
+  /^\s*File\s+"[^"]+",\s*line\s+\d+/m,
+  /\b(?:[A-Z][A-Za-z0-9]*(?:Error|Exception|Fault)|Error|UnhandledPromiseRejection)\s*:/,
+  /\b(?:ENOENT|EACCES|EPERM|EBUSY|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EADDRINUSE|ENOTFOUND|ERR_[A-Z0-9_]+)\b/,
+  /^\s*panic:\s+/m,
+  /\bthread\s+'[^']+'\s+panicked\s+at\b/,
+  /\berror(?:\[[A-Z]\d+\]|\s+(?:TS|CS|E)\d+)\s*:/i,
+];
+
+/**
+ * Match bypass slash commands that must always pass through untouched.
+ * @param {string} rawPrompt
+ * @returns {string | null}
+ */
+export function matchBypassSlashPrefix(rawPrompt) {
+  const m = String(rawPrompt ?? "").match(BYPASS_SLASH_PREFIX_RE);
+  return m ? m[1].toLowerCase() : null;
+}
+
+/**
+ * Detect error stack traces, tracebacks, runtime exceptions, or compiler error headers.
+ * @param {string} rawPrompt
+ * @returns {boolean}
+ */
+export function hasErrorStackTrace(rawPrompt) {
+  const text = String(rawPrompt ?? "");
+  return STACK_TRACE_PATTERNS.some((re) => re.test(text));
+}
+
+/**
+ * Detect short, clear, conversational prompts (<= 14 words with no file paths,
+ * no error stack traces, and no code blocks) that should pass through with zero
+ * Ollama call and zero systemMessage injection.
+ * @param {import("./types.mjs").ParsedPrompt} parsed
+ * @param {string} rawPrompt
+ * @returns {boolean}
+ */
+export function isShortConversationalPrompt(parsed, rawPrompt) {
+  if (!parsed || !parsed.trimmed) return false;
+  if (parsed.naturalWordCount > SHORT_CONVERSATIONAL_MAX_WORDS) return false;
+  if (parsed.filePaths.length > 0 || parsed.atFileMentions.length > 0) return false;
+  if (parsed.fencedCodeBlocks.length > 0 || /```|~~~/.test(String(rawPrompt ?? ""))) return false;
+  if (EXTRA_FILE_PATH_RE.test(String(rawPrompt ?? ""))) return false;
+  if (hasErrorStackTrace(rawPrompt)) return false;
+  return true;
+}
 
 /**
  * Pure turn orchestrator wiring gating, workspace grounding, lockout checks,
@@ -41,15 +105,98 @@ export async function runTurn(request, ports) {
     return { kind: "pass_through", reason: "empty_prompt" };
   }
 
+  const dedupTtlMs =
+    Number(config.dedupTtlMs) > 0 ? Number(config.dedupTtlMs) : DEFAULT_DEDUP_TTL_MS;
+  const rawPromptHash = sha256Tag(normalizeExact(request.rawPrompt));
+  const trimmedPromptHash = sha256Tag(parsed.trimmed);
+
+  const recordAntigravitySeen = () => {
+    if (request.editor !== "antigravity" || config.dryRun) return;
+    const keys =
+      typeof ports.scopeKeys === "function"
+        ? ports.scopeKeys(request)
+        : { convKey: null, wsKey: null };
+    if (!keys?.convKey) return;
+    if (typeof ports.recordRecentInput === "function") {
+      ports.recordRecentInput(keys.convKey, rawPromptHash, nowMs, dedupTtlMs);
+      return;
+    }
+    if (typeof ports.savePending === "function") {
+      ports.savePending({
+        schemaVersion: SCHEMA_VERSION,
+        id:
+          typeof ports.makeRecordId === "function"
+            ? ports.makeRecordId(nowMs)
+            : `seen_${nowMs}`,
+        kind: "antigravity_seen_input",
+        editor: "antigravity",
+        convKey: keys.convKey,
+        wsKey: null,
+        createdAtMs: nowMs,
+        expiresAtMs: nowMs + dedupTtlMs,
+        rawPrompt: "",
+        rawPromptHash,
+        rewrittenPrompt: "",
+        rewrittenPromptHash: "",
+        rewrittenWithoutExplanations: "",
+        fallbackMarkerId: null,
+      });
+    }
+  };
+
+  // Bypass explicit control/mode slash commands immediately (zero Ollama call, zero injection).
+  const bypassSlash = matchBypassSlashPrefix(request.rawPrompt);
+  if (bypassSlash) {
+    recordAntigravitySeen();
+    return {
+      kind: "pass_through",
+      reason: bypassSlash === "/raw" ? "manual_raw_bypass" : "bypass_slash_command",
+    };
+  }
+
   const pendingCandidates =
     request.editor === "cli" ? [] : ports.loadPending(request, nowMs);
+
+  // Antigravity wakeup deduplication: invocationNum resets to 0 on background swarm
+  // wakeups while lastUserInput still holds the prior human prompt.
+  if (request.editor === "antigravity" && !request.forceTranslate) {
+    const keys =
+      typeof ports.scopeKeys === "function"
+        ? ports.scopeKeys(request)
+        : { convKey: null, wsKey: null };
+    if (
+      keys?.convKey &&
+      typeof ports.hasRecentInput === "function" &&
+      (ports.hasRecentInput(keys.convKey, rawPromptHash, nowMs, dedupTtlMs) ||
+        ports.hasRecentInput(keys.convKey, trimmedPromptHash, nowMs, dedupTtlMs))
+    ) {
+      return { kind: "pass_through", reason: "duplicate_wakeup_input" };
+    }
+    const seenMatch = pendingCandidates.find(
+      (rec) =>
+        rec &&
+        rec.kind === "antigravity_seen_input" &&
+        Number(rec.expiresAtMs || 0) > nowMs &&
+        (rec.rawPromptHash === rawPromptHash || rec.rawPromptHash === trimmedPromptHash)
+    );
+    if (seenMatch) {
+      return { kind: "pass_through", reason: "duplicate_wakeup_input" };
+    }
+  }
 
   const decision = evaluateGate(request, parsed, pendingCandidates, config);
   if (decision.action === "pass_through") {
     if (decision.matchedRecord && !config.dryRun) {
       ports.consumePending(decision.matchedRecord);
     }
+    recordAntigravitySeen();
     return { kind: "pass_through", reason: decision.reason };
+  }
+
+  // Skip short, clear, conversational prompts (<= 14 words, no paths/stack traces/code blocks).
+  if (!request.forceTranslate && isShortConversationalPrompt(parsed, request.rawPrompt)) {
+    recordAntigravitySeen();
+    return { kind: "pass_through", reason: "short_conversational" };
   }
 
   // Collect bounded read-only workspace context BEFORE lockout check so
@@ -87,6 +234,7 @@ export async function runTurn(request, ports) {
           });
         }
       }
+      recordAntigravitySeen();
       return {
         kind: "fallback_active_model",
         unavailableCode,
@@ -219,7 +367,10 @@ export async function runTurn(request, ports) {
     backend.content,
     parsed,
     workspaceContext,
-    { autoApplyMaxWords: config.autoApplyMaxWords }
+    {
+      autoApplyMaxWords: config.autoApplyMaxWords,
+      doneReason: backend.doneReason || null,
+    }
   );
   if (!validated.ok) {
     return buildFallbackAction(validated.code, validated.reason);
@@ -227,9 +378,11 @@ export async function runTurn(request, ports) {
 
   const { translation } = validated;
   if (!translation.needsTranslation) {
+    recordAntigravitySeen();
     return { kind: "pass_through", reason: "ai_no_translation_needed" };
   }
   if (translation.unchanged) {
+    recordAntigravitySeen();
     return { kind: "pass_through", reason: "unchanged_prompt" };
   }
 
@@ -240,8 +393,9 @@ export async function runTurn(request, ports) {
     (config.reviewMode === "auto" && translation.needsUserReview === false);
 
   if (shouldAutoApply) {
+    const compactSystemInstruction = formatAutoAppliedInstruction(translation.rewrittenPrompt);
     const autoRendered = renderAutoApplyPreview({
-      translation,
+      translation: { ...translation, ambiguities: [] },
       model: backend.model || config.model,
       latencyMs,
     });
@@ -258,16 +412,17 @@ export async function runTurn(request, ports) {
         expiresAtMs: nowMs + 120_000,
         rawPrompt: request.rawPrompt,
         rawPromptHash: sha256Tag(normalizeExact(request.rawPrompt)),
-        rewrittenPrompt: autoRendered.systemInstruction,
+        rewrittenPrompt: compactSystemInstruction,
         rewrittenPromptHash: sha256Tag(normalizeExact(translation.rewrittenPrompt)),
         rewrittenWithoutExplanations: translation.rewrittenWithoutExplanations,
         fallbackMarkerId: null,
       });
     }
+    recordAntigravitySeen();
     return {
       kind: "auto_apply_translation",
       translation,
-      systemInstruction: autoRendered.systemInstruction,
+      systemInstruction: compactSystemInstruction,
       previewMarkdown: autoRendered.markdown,
       previewPlainText: autoRendered.plainText,
       model: backend.model || config.model,

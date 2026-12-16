@@ -1,3 +1,20 @@
+import { formatAutoAppliedInstruction } from "../core/prompt-contract.mjs";
+
+/**
+ * Format compact auto-applied handoff text for Cursor MCP retrieval:
+ * 1-line [Clarified Prompt] header, <= 120 words, no ambiguity filler.
+ * @param {string | import("../core/types.mjs").HookAction} actionOrText
+ * @param {{ maxWords?: number }} [opts]
+ * @returns {string}
+ */
+export function formatCursorAutoHandoff(actionOrText, opts = {}) {
+  const raw =
+    typeof actionOrText === "string"
+      ? actionOrText
+      : actionOrText?.systemInstruction || actionOrText?.translation?.rewrittenPrompt || "";
+  return formatAutoAppliedInstruction(raw, opts);
+}
+
 /**
  * Parse Cursor beforeSubmitPrompt stdin JSON into normalized HookRequest.
  * @param {string} rawStdin

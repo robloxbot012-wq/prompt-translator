@@ -7,6 +7,7 @@ import { atomicWriteFileSync } from "./config.mjs";
 const MAX_WS_FILES = 5;
 const MAX_GC_UNLINKS = 20;
 const ORPHAN_TMP_AGE_MS = 60_000;
+export const DEFAULT_ANTIGRAVITY_DEDUP_TTL_MS = 30 * 60 * 1000;
 
 function canonicalRoot(workspaceRoot) {
   if (!workspaceRoot) return "";
@@ -130,8 +131,23 @@ export function createPendingStore(homeDir) {
     } catch {}
   }
 
+  function readSeenFile(convKey, nowMs) {
+    if (!convKey) return null;
+    try {
+      const filePath = join(pendingDir, `seen_${convKey}.json`);
+      if (!existsSync(filePath)) return null;
+      const rec = JSON.parse(readFileSync(filePath, "utf8"));
+      if (!rec || typeof rec !== "object" || rec.schemaVersion !== 1) return null;
+      if (Number(rec.expiresAtMs || 0) <= nowMs) return null;
+      return rec;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Load unexpired pending records ordered conv_ first, then newest ws_ records.
+   * For Antigravity, also attaches any unexpired seen-input record for wakeup dedup.
    * @param {import("../core/types.mjs").HookRequest} request
    * @param {number} nowMs
    * @returns {import("../core/types.mjs").PendingRecord[]}
@@ -170,14 +186,49 @@ export function createPendingStore(homeDir) {
       }
     }
 
+    if (request.editor === "antigravity" && convKey) {
+      const seenRec = readSeenFile(convKey, nowMs);
+      if (seenRec && typeof seenRec.rawPromptHash === "string" && seenRec.rawPromptHash) {
+        results.push({
+          schemaVersion: 1,
+          id: `seen_${convKey}`,
+          kind: "antigravity_seen_input",
+          editor: "antigravity",
+          convKey,
+          wsKey: null,
+          createdAtMs: Number(seenRec.createdAtMs || 0),
+          expiresAtMs: Number(seenRec.expiresAtMs || 0),
+          rawPrompt: "",
+          rawPromptHash: seenRec.rawPromptHash,
+          rewrittenPrompt: "",
+          rewrittenPromptHash: "",
+          rewrittenWithoutExplanations: "",
+          fallbackMarkerId: null,
+        });
+      }
+    }
+
     return results;
   }
 
   /**
    * Atomically persist a pending record to its conv_ file and (when wsKey set) ws_ dir.
+   * Seen-input dedup records are persisted in their isolated seen_<convKey>.json slot.
    * @param {import("../core/types.mjs").PendingRecord} record
    */
   function savePending(record, nowMs = Date.now()) {
+    if (record && record.kind === "antigravity_seen_input") {
+      if (record.convKey && record.rawPromptHash) {
+        const createdAt = Number(record.createdAtMs || nowMs);
+        const ttlMs =
+          Number(record.expiresAtMs) > createdAt
+            ? Number(record.expiresAtMs) - createdAt
+            : DEFAULT_ANTIGRAVITY_DEDUP_TTL_MS;
+        recordAntigravityInput(record.convKey, record.rawPromptHash, createdAt, ttlMs);
+        gcBestEffort(nowMs, null);
+      }
+      return;
+    }
     mkdirSync(pendingDir, { recursive: true });
     const serialized = `${JSON.stringify(record, null, 2)}\n`;
     if (record.convKey) {
@@ -224,7 +275,7 @@ export function createPendingStore(homeDir) {
       const seenIds = new Set();
       for (const ent of readdirSync(pendingDir, { withFileTypes: true })) {
         const full = join(pendingDir, ent.name);
-        if (ent.isFile() && ent.name.endsWith(".json")) {
+        if (ent.isFile() && ent.name.endsWith(".json") && !ent.name.startsWith("seen_")) {
           const rec = readPendingFile(full, nowMs);
           if (rec && !seenIds.has(rec.id)) {
             seenIds.add(rec.id);
@@ -274,7 +325,7 @@ export function createPendingStore(homeDir) {
       if (!existsSync(pendingDir)) return null;
       for (const ent of readdirSync(pendingDir, { withFileTypes: true })) {
         const full = join(pendingDir, ent.name);
-        if (ent.isFile() && ent.name.endsWith(".json")) {
+        if (ent.isFile() && ent.name.endsWith(".json") && !ent.name.startsWith("seen_")) {
           const rec = readPendingFile(full, nowMs);
           if (rec && rec.kind === "cursor_auto_handoff") all.push(rec);
         } else if (ent.isDirectory() && ent.name.startsWith("ws_")) {
@@ -294,20 +345,31 @@ export function createPendingStore(homeDir) {
 
   /**
    * Check if a recent Antigravity input with the same rawPromptHash exists (dedup guard).
+   * Defaults to a 30-minute TTL to suppress duplicate background swarm wakeup injections.
    * @param {string} convKey
    * @param {string} rawPromptHash
    * @param {number} [nowMs]
    * @param {number} [ttlMs]
    * @returns {boolean}
    */
-  function hasRecentAntigravityInput(convKey, rawPromptHash, nowMs = Date.now(), ttlMs = 300_000) {
+  function hasRecentAntigravityInput(
+    convKey,
+    rawPromptHash,
+    nowMs = Date.now(),
+    ttlMs = DEFAULT_ANTIGRAVITY_DEDUP_TTL_MS
+  ) {
     try {
-      const filePath = join(pendingDir, `seen_${convKey}.json`);
-      if (!existsSync(filePath)) return false;
-      const rec = JSON.parse(readFileSync(filePath, "utf8"));
-      if (!rec || typeof rec !== "object" || rec.schemaVersion !== 1) return false;
+      const rec = readSeenFile(convKey, nowMs);
+      if (!rec) return false;
       if (rec.rawPromptHash !== rawPromptHash) return false;
-      if (Number(rec.expiresAtMs || 0) <= nowMs) return false;
+      if (
+        Number.isFinite(ttlMs) &&
+        ttlMs > 0 &&
+        Number.isFinite(rec.createdAtMs) &&
+        Number(rec.createdAtMs) + ttlMs <= nowMs
+      ) {
+        return false;
+      }
       return true;
     } catch {
       return false;
@@ -316,18 +378,26 @@ export function createPendingStore(homeDir) {
 
   /**
    * Record an Antigravity input to prevent duplicate background-wakeup re-translations.
+   * Defaults to a 30-minute TTL.
    * @param {string} convKey
    * @param {string} rawPromptHash
    * @param {number} [nowMs]
    * @param {number} [ttlMs]
    */
-  function recordAntigravityInput(convKey, rawPromptHash, nowMs = Date.now(), ttlMs = 300_000) {
+  function recordAntigravityInput(
+    convKey,
+    rawPromptHash,
+    nowMs = Date.now(),
+    ttlMs = DEFAULT_ANTIGRAVITY_DEDUP_TTL_MS
+  ) {
     mkdirSync(pendingDir, { recursive: true });
+    const effectiveTtl =
+      Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : DEFAULT_ANTIGRAVITY_DEDUP_TTL_MS;
     const record = {
       schemaVersion: 1,
       rawPromptHash,
       createdAtMs: nowMs,
-      expiresAtMs: nowMs + ttlMs,
+      expiresAtMs: nowMs + effectiveTtl,
     };
     atomicWriteFileSync(join(pendingDir, `seen_${convKey}.json`), `${JSON.stringify(record, null, 2)}\n`);
   }

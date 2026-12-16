@@ -1,3 +1,4 @@
+import { formatAutoAppliedInstruction } from "../core/prompt-contract.mjs";
 import { normalizeInvocationNum } from "../core/types.mjs";
 
 /**
@@ -54,11 +55,17 @@ export function encodeAntigravityOutput(action, opts = {}) {
   }
 
   if (action.kind === "auto_apply_translation") {
+    const compactInstruction = formatAutoAppliedInstruction(
+      action.systemInstruction || action.translation?.rewrittenPrompt || ""
+    );
+    if (!compactInstruction) {
+      return {};
+    }
     return {
       injectSteps: [
         {
           systemMessage: {
-            systemMessage: action.systemInstruction || "",
+            systemMessage: compactInstruction,
           },
         },
       ],

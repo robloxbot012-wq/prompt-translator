@@ -91,7 +91,7 @@ describe("hook-antigravity subprocess contract (cmd.exe /c)", () => {
       {
         conversationId: "ag-1",
         workspacePaths: [process.cwd()],
-        lastUserInput: "can we make the model have more generalization in training",
+        lastUserInput: "can we make the model have more generalization in training inside train.py so validation loss stops diverging",
       },
       {
         PROMPT_TRANSLATOR_HOME: home,
@@ -125,7 +125,7 @@ describe("hook-antigravity subprocess contract (cmd.exe /c)", () => {
       {
         conversationId: "ag-fb-direct",
         workspacePaths: [process.cwd()],
-        lastUserInput: "can we make the model have more generalization in training",
+        lastUserInput: "can we make the model have more generalization in training inside train.py so validation loss stops diverging",
       },
       {
         PROMPT_TRANSLATOR_HOME: homeDirect,
@@ -150,7 +150,7 @@ describe("hook-antigravity subprocess contract (cmd.exe /c)", () => {
       {
         conversationId: "ag-fb",
         workspacePaths: [process.cwd()],
-        lastUserInput: "can we make the model have more generalization in training",
+        lastUserInput: "can we make the model have more generalization in training inside train.py so validation loss stops diverging",
       },
       {
         PROMPT_TRANSLATOR_HOME: home,
@@ -191,7 +191,7 @@ describe("hook-antigravity subprocess contract (cmd.exe /c)", () => {
       {
         conversationId: "ag-cf",
         workspacePaths: [process.cwd()],
-        lastUserInput: "can we make the model have more generalization in training",
+        lastUserInput: "can we make the model have more generalization in training inside train.py so validation loss stops diverging",
       },
       {
         PROMPT_TRANSLATOR_HOME: home,
@@ -215,16 +215,16 @@ describe("hook-antigravity subprocess contract (cmd.exe /c)", () => {
       needsUserReview: false,
       reviewReason: "Short clear rewrite",
       style: "concise",
-      rewrittenPrompt: "Reduce overfitting (prevent memorizing training data) in training.",
+      rewrittenPrompt: "Reduce overfitting (prevent memorizing training data) in train.py during training.",
       introducedTerms: [],
-      ambiguities: [],
+      ambiguities: ["Confirm epoch count"],
     });
 
     const autoOut = await runAntigravityViaCmd(
       {
         conversationId: "ag-auto-1",
         workspacePaths: [process.cwd()],
-        lastUserInput: "can we make the model have more generalization in training",
+        lastUserInput: "can we make the model have more generalization in training inside train.py so validation loss stops diverging",
       },
       {
         PROMPT_TRANSLATOR_HOME: home,
@@ -232,7 +232,12 @@ describe("hook-antigravity subprocess contract (cmd.exe /c)", () => {
       }
     );
     assert.equal(autoOut.terminationBehavior, undefined);
-    assert.ok(autoOut.injectSteps[0].systemMessage.systemMessage.includes("Auto-Applied"));
+    const sysMsg = autoOut.injectSteps[0].systemMessage.systemMessage;
+    assert.ok(sysMsg.startsWith("[Clarified Prompt] "), `expected compact header, got: ${sysMsg}`);
+    assert.ok(!sysMsg.includes("Auto-Applied Single-Turn Clarification"));
+    assert.ok(!sysMsg.includes("Possible ambiguities"));
+    assert.ok(!sysMsg.includes("Confirm epoch count"));
+    assert.ok(sysMsg.trim().split(/\s+/).length <= 120);
     assert.equal(autoOut.injectSteps[0].systemMessage.metadata, undefined);
 
     const urlSkip = await startMockOllama({
@@ -240,7 +245,7 @@ describe("hook-antigravity subprocess contract (cmd.exe /c)", () => {
       needsUserReview: false,
       reviewReason: "Simple conversational question",
       style: "concise",
-      rewrittenPrompt: "So is it set up to automatically run",
+      rewrittenPrompt: "So is the scheduled backup workflow already set up to automatically run every morning without manual confirmation from me",
       introducedTerms: [],
       ambiguities: [],
     });
@@ -249,7 +254,7 @@ describe("hook-antigravity subprocess contract (cmd.exe /c)", () => {
       {
         conversationId: "ag-auto-2",
         workspacePaths: [process.cwd()],
-        lastUserInput: "So is it set up to automatically run",
+        lastUserInput: "So is the scheduled backup workflow already set up to automatically run every morning without manual confirmation from me",
       },
       {
         PROMPT_TRANSLATOR_HOME: home,
@@ -271,7 +276,7 @@ describe("hook-antigravity subprocess contract (cmd.exe /c)", () => {
         req.on("data", (c) => (body += c));
         req.on("end", () => {
           res.writeHead(200, { "Content-Type": "application/x-ndjson" });
-          res.end(`${JSON.stringify({ message: { content: JSON.stringify({ needsTranslation: true, needsUserReview: false, style: "concise", rewrittenPrompt: "Reduce overfitting in training.", introducedTerms: [], ambiguities: [] }) }, done: true })}\n`);
+          res.end(`${JSON.stringify({ message: { content: JSON.stringify({ needsTranslation: true, needsUserReview: false, style: "concise", rewrittenPrompt: "Reduce overfitting in train.py during training.", introducedTerms: [], ambiguities: ["Unused ambiguity note"] }) }, done: true })}\n`);
         });
       });
       server.listen(0, "127.0.0.1", () => {
@@ -284,7 +289,7 @@ describe("hook-antigravity subprocess contract (cmd.exe /c)", () => {
     const payload = {
       conversationId: "ag-dedup-1",
       workspacePaths: [process.cwd()],
-      lastUserInput: "can we make the model have more generalization in training",
+      lastUserInput: "can we make the model have more generalization in training inside train.py so validation loss stops diverging",
     };
 
     const firstOut = await runAntigravityViaCmd(payload, {
@@ -292,6 +297,8 @@ describe("hook-antigravity subprocess contract (cmd.exe /c)", () => {
       PROMPT_TRANSLATOR_OLLAMA_URL: url,
     });
     assert.ok(firstOut.injectSteps, "first call should return injectSteps");
+    assert.ok(firstOut.injectSteps[0].systemMessage.systemMessage.startsWith("[Clarified Prompt] "));
+    assert.ok(!firstOut.injectSteps[0].systemMessage.systemMessage.includes("Unused ambiguity note"));
     assert.equal(callCount, 1, "mock Ollama should be hit exactly once on first call");
 
     const secondOut = await runAntigravityViaCmd(payload, {
@@ -300,5 +307,54 @@ describe("hook-antigravity subprocess contract (cmd.exe /c)", () => {
     });
     assert.deepEqual(secondOut, {}, "second call with same input should return {}");
     assert.equal(callCount, 1, "mock Ollama should NOT be hit a second time");
+  });
+
+  it("passes through bypass slash commands and short conversational prompts with zero Ollama calls", async () => {
+    const home = mkdtempSync(join(os.tmpdir(), "pt-ag-short-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+
+    let callCount = 0;
+    const url = await new Promise((resolvePromise) => {
+      const server = http.createServer((req, res) => {
+        callCount++;
+        res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+        res.end(`${JSON.stringify({ message: { content: "{}" }, done: true })}\n`);
+      });
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address();
+        cleanups.push(() => new Promise((r) => server.close(() => r())));
+        resolvePromise(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+
+    const skipInputs = [
+      "I thought a graphify was going to solve this issue",
+      "nvm it was correct",
+      "yes go ahead",
+      "ok do it",
+      "/compact keep errors and summary of all fifteen edited files in src/core/orchestrator.mjs",
+      "/summarize all changes we made to src/core/orchestrator.mjs across the session",
+      "/clear reset conversation memory",
+      "/nocompact continue with the remaining fixes in src/core/orchestrator.mjs",
+      "/raw refactor src/core/orchestrator.mjs without any prompt translation",
+      "/bro check why the local build failed in src/core/orchestrator.mjs",
+      "/local-aide read src/core/orchestrator.mjs directly without local redirection",
+    ];
+
+    for (let i = 0; i < skipInputs.length; i += 1) {
+      const out = await runAntigravityViaCmd(
+        {
+          conversationId: `ag-skip-${i}`,
+          workspacePaths: [process.cwd()],
+          lastUserInput: skipInputs[i],
+        },
+        {
+          PROMPT_TRANSLATOR_HOME: home,
+          PROMPT_TRANSLATOR_OLLAMA_URL: url,
+        }
+      );
+      assert.deepEqual(out, {}, `expected {} pass_through for: ${skipInputs[i]}`);
+    }
+    assert.equal(callCount, 0, "Ollama should never be called for bypass slash commands or short conversational prompts");
   });
 });

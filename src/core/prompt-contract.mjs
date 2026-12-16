@@ -3,6 +3,9 @@ import { sanitizeUntrustedText } from "./redactor.mjs";
 import { normalizeExact } from "./similarity.mjs";
 import { DEFAULT_AUTO_APPLY_MAX_WORDS } from "./types.mjs";
 
+export const AUTO_APPLY_MAX_OUTPUT_WORDS = 120;
+export const CLARIFIED_PROMPT_PREFIX = "[Clarified Prompt]";
+
 export const TRANSLATION_RESPONSE_SCHEMA = Object.freeze({
   type: "object",
   additionalProperties: false,
@@ -49,9 +52,9 @@ Return ONLY valid JSON matching the requested schema:
 - needsUserReview: false for short, clear, unambiguous translations (style="concise", ambiguities=[]) that can run automatically without pausing the user. Set true ONLY when user intervention is genuinely needed (genuine ambiguities, multi-part complex tasks, or major technical reinterpretations where the user should verify or edit before execution).
 - reviewReason: Brief 3 to 12 word explanation of why review is or is not needed (empty string if needsTranslation is false).
 - style: "concise" for short single-intent requests (1 to 3 crisp sentences), or "structured" for multi-part or complex requests ("Goal: ..." followed by concise "- " bullet points and relevant observed paths).
-- rewrittenPrompt: The rewritten prompt ready to submit directly to the coding model (or the original prompt when needsTranslation is false).
-- introducedTerms: Every technical term you introduced or swapped in that was NOT already in <raw_user_prompt>, paired with a brief plain-language explanation (5 to 18 words).
-- ambiguities: 0 to 3 short standalone clarification notes ONLY when genuine ambiguity exists; otherwise [].
+- rewrittenPrompt: The crisp rewritten prompt (<= 120 words, zero filler or meta-commentary) ready to submit directly to the coding model (or the original prompt when needsTranslation is false).
+- introducedTerms: Up to 5 key technical terms you introduced or swapped in that were NOT already in <raw_user_prompt>, each paired with a brief plain-language explanation (5 to 15 words).
+- ambiguities: [] by default; include 1 to 2 ultra-short notes ONLY for genuine blocking contradictions (never speculative filler).
 
 Strict rules:
 1. Domain accuracy and grounding: Translate plain-language intent into precise engineering terms grounded ONLY in paths and details visible in <workspace_context> or <raw_user_prompt>. For example, "make the model have more generalization in training" becomes "reduce overfitting" with relevant training levers seen in the repo. Never invent file paths, modules, or symbols.
@@ -112,9 +115,20 @@ export function buildOllamaChatRequest({
   workspaceContext,
   model,
   schemaFormat = TRANSLATION_RESPONSE_SCHEMA,
-  numCtx = 4096,
-  numPredict = 512,
+  numCtx,
+  numPredict,
 }) {
+  const promptLen = parsedPrompt?.raw?.length || 0;
+  const effectiveNumPredict =
+    Number.isFinite(numPredict) && numPredict > 0
+      ? numPredict
+      : Math.min(2048, Math.max(1024, Math.ceil(promptLen * 0.8) + 640));
+  const effectiveNumCtx =
+    Number.isFinite(numCtx) && numCtx > 0
+      ? numCtx
+      : effectiveNumPredict > 1024
+        ? 6144
+        : 4096;
   const previewBlocks = parsedPrompt.fencedCodeBlocks.slice(0, 4).map((blk) => {
     const clean = sanitizeUntrustedText(blk.raw);
     const preview = clean.length > 400 ? `${clean.slice(0, 397)}...` : clean;
@@ -149,8 +163,8 @@ export function buildOllamaChatRequest({
     format: schemaFormat,
     options: {
       temperature: 0.1,
-      ...(Number.isFinite(numCtx) && numCtx > 0 ? { num_ctx: numCtx } : {}),
-      num_predict: numPredict,
+      ...(Number.isFinite(effectiveNumCtx) && effectiveNumCtx > 0 ? { num_ctx: effectiveNumCtx } : {}),
+      num_predict: effectiveNumPredict,
     },
     messages: [
       { role: "system", content: TRANSLATION_SYSTEM_PROMPT },
@@ -163,25 +177,94 @@ function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function parseModelJson(rawContent) {
-  let text = String(rawContent ?? "").trim();
-  text = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-  const fenceMatch = text.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i);
-  if (fenceMatch) text = fenceMatch[1].trim();
+function tryJsonParse(candidate) {
   try {
-    return JSON.parse(text);
+    return JSON.parse(candidate);
   } catch {
-    const first = text.indexOf("{");
-    const last = text.lastIndexOf("}");
-    if (first >= 0 && last > first) {
+    // Retry after removing trailing commas before } or ]
+    const cleaned = candidate.replace(/,\s*([}\]])/g, "$1");
+    if (cleaned !== candidate) {
       try {
-        return JSON.parse(text.slice(first, last + 1));
+        return JSON.parse(cleaned);
       } catch {
         return null;
       }
     }
     return null;
   }
+}
+
+/**
+ * Extract a complete JSON string value for a given key from a truncated JSON object.
+ * Returns null if the key is missing or its string value was cut off before closing quote.
+ * @param {string} text
+ * @param {string} key
+ * @returns {string | null}
+ */
+function extractClosedJsonString(text, key) {
+  const keyMatch = new RegExp(`"${escapeRegExp(key)}"\\s*:\\s*"`).exec(text);
+  if (!keyMatch) return null;
+  let i = keyMatch.index + keyMatch[0].length;
+  let escaped = false;
+  while (i < text.length) {
+    const ch = text[i];
+    if (escaped) {
+      escaped = false;
+    } else if (ch === "\\") {
+      escaped = true;
+    } else if (ch === '"') {
+      const rawLiteral = text.slice(keyMatch.index + keyMatch[0].length - 1, i + 1);
+      try {
+        return JSON.parse(rawLiteral);
+      } catch {
+        return null;
+      }
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function recoverTruncatedTranslationJson(text) {
+  const rewrittenPrompt = extractClosedJsonString(text, "rewrittenPrompt");
+  if (!rewrittenPrompt) return null;
+  const needsTranslationMatch = /"needsTranslation"\s*:\s*(true|false)/.exec(text);
+  const needsUserReviewMatch = /"needsUserReview"\s*:\s*(true|false)/.exec(text);
+  const style = extractClosedJsonString(text, "style") || "concise";
+  const reviewReason = extractClosedJsonString(text, "reviewReason") || "";
+  return {
+    needsTranslation: needsTranslationMatch ? needsTranslationMatch[1] === "true" : true,
+    needsUserReview: needsUserReviewMatch ? needsUserReviewMatch[1] === "true" : false,
+    reviewReason,
+    style,
+    rewrittenPrompt,
+    introducedTerms: [],
+    ambiguities: [],
+  };
+}
+
+function parseModelJson(rawContent) {
+  let text = String(rawContent ?? "").trim();
+  text = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  text = text.replace(/<think>[\s\S]*$/gi, "").trim();
+
+  const fenceMatch = text.match(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```/i);
+  if (fenceMatch) text = fenceMatch[1].trim();
+
+  const direct = tryJsonParse(text);
+  if (direct !== null) return direct;
+
+  const first = text.indexOf("{");
+  const last = text.lastIndexOf("}");
+  if (first >= 0 && last > first) {
+    const sliced = tryJsonParse(text.slice(first, last + 1));
+    if (sliced !== null) return sliced;
+  }
+
+  if (first >= 0) {
+    return recoverTruncatedTranslationJson(text.slice(first));
+  }
+  return null;
 }
 
 function splitCodeSegments(text) {
@@ -296,7 +379,11 @@ export function validateAndRepairTranslation(rawContent, parsedPrompt, workspace
   const autoApplyMaxWords = opts.autoApplyMaxWords || DEFAULT_AUTO_APPLY_MAX_WORDS;
   const parsed = parseModelJson(rawContent);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { ok: false, code: "invalid_output", reason: "Model returned invalid JSON" };
+    const reason =
+      opts.doneReason === "length"
+        ? "Model output truncated before completing JSON (done_reason=length)"
+        : "Model returned invalid JSON";
+    return { ok: false, code: "invalid_output", reason };
   }
 
   const needsTranslation = parsed.needsTranslation !== false;
@@ -491,4 +578,93 @@ export function validateAndRepairTranslation(rawContent, parsedPrompt, workspace
       unchanged,
     },
   };
+}
+
+function truncateTextToWords(text, wordLimit) {
+  const clean = String(text ?? "").trim();
+  if (!clean || wordLimit <= 0) return "";
+
+  const matches = [...clean.matchAll(/\S+/g)];
+  if (matches.length <= wordLimit) return clean;
+
+  // Never split mid-fence; if fenced code blocks are present, trim only prose segments.
+  if (/```|~~~/.test(clean)) {
+    const segments = splitCodeSegments(clean);
+    let remaining = wordLimit;
+    const out = [];
+    for (const seg of segments) {
+      if (seg.isCode) {
+        const segWords = (seg.text.match(/\S+/g) || []).length;
+        if (segWords <= remaining || out.length === 0) {
+          out.push(seg.text);
+          remaining = Math.max(0, remaining - segWords);
+        }
+      } else if (remaining > 0) {
+        const segMatches = [...seg.text.matchAll(/\S+/g)];
+        if (segMatches.length <= remaining) {
+          out.push(seg.text);
+          remaining -= segMatches.length;
+        } else {
+          const endIdx = segMatches[remaining - 1].index + segMatches[remaining - 1][0].length;
+          const sliced = seg.text.slice(0, endIdx).replace(/[,;:\-–—]+$/, "").trimEnd();
+          out.push(`${sliced}...`);
+          remaining = 0;
+        }
+      }
+    }
+    return out.join("").replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  const endIdx = matches[wordLimit - 1].index + matches[wordLimit - 1][0].length;
+  const sliced = clean.slice(0, endIdx).trimEnd();
+  const minSentenceCut = Math.floor(sliced.length * 0.6);
+  const sentenceMatches = [...sliced.matchAll(/[.!?](?=\s|$)/g)];
+  for (let i = sentenceMatches.length - 1; i >= 0; i -= 1) {
+    const cutPos = sentenceMatches[i].index + 1;
+    if (cutPos >= minSentenceCut) {
+      return sliced.slice(0, cutPos).trim();
+    }
+  }
+  return `${sliced.replace(/[,;:\-–—]+$/, "").trimEnd()}...`;
+}
+
+/**
+ * Format a compact single-line-header clarification for auto-applied prompts.
+ * Strips legacy verbose wrappers and omits all "Possible ambiguities" filler so
+ * auto-applied injections never bloat cloud prompt caches across subsequent turns.
+ * @param {string} rawInstructionOrRewrite
+ * @param {{ maxWords?: number }} [opts]
+ * @returns {string}
+ */
+export function formatAutoAppliedInstruction(rawInstructionOrRewrite, opts = {}) {
+  const maxWords =
+    Number.isFinite(opts.maxWords) && opts.maxWords > 2
+      ? Math.floor(opts.maxWords)
+      : AUTO_APPLY_MAX_OUTPUT_WORDS;
+
+  let body = String(rawInstructionOrRewrite ?? "").replace(/\r\n?/g, "\n").trim();
+  if (!body) return "";
+
+  // Strip legacy 3-line verbose Auto-Applied header if present.
+  body = body
+    .replace(/^\s*\[Prompt Translator\s*\|\s*Auto-Applied Single-Turn Clarification\][ \t]*(?:\n+|$)/i, "")
+    .replace(/^\s*Treat this clarified technical interpretation[^\n]*(?:\n+|$)/i, "")
+    .replace(/^\s*\[Clarified Prompt\][ \t]*/i, "")
+    .trim();
+
+  // Strip any trailing "Possible ambiguities noted by local translator" filler block.
+  body = body
+    .replace(
+      /\n*\s*Possible ambiguities noted by local translator[^\n]*(?:\n[\s\S]*)?$/i,
+      ""
+    )
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  if (!body) return "";
+
+  // Reserve 2 words for "[Clarified Prompt]".
+  const capped = truncateTextToWords(body, Math.max(1, maxWords - 2));
+  if (!capped) return "";
+  return `${CLARIFIED_PROMPT_PREFIX} ${capped}`;
 }

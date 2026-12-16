@@ -249,7 +249,7 @@ function streamChatOnce(urlStr, headers, bodyObj, { connectMs, stallMs, hardTime
             });
           }
 
-          finish({ ok: true, status, content: contentAcc });
+          finish({ ok: true, status, content: contentAcc, doneReason: doneReason || null });
         });
       }
     );
@@ -334,6 +334,7 @@ export async function callOllamaChat(config, requestBody) {
   return {
     ok: true,
     content: res.content,
+    doneReason: res.doneReason || null,
     model: requestBody.model,
     endpointMode: endpoint.mode,
     elapsedMs: Math.max(1, Date.now() - startMs),

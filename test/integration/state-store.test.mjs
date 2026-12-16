@@ -3,7 +3,11 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
-import { computeScopeKeys, createPendingStore } from "../../src/adapters/state-store.mjs";
+import {
+  computeScopeKeys,
+  createPendingStore,
+  DEFAULT_ANTIGRAVITY_DEDUP_TTL_MS,
+} from "../../src/adapters/state-store.mjs";
 import { SCHEMA_VERSION, sha256Tag } from "../../src/core/types.mjs";
 
 // Antigravity wakeup deduplication tests use recordAntigravityInput / hasRecentAntigravityInput
@@ -197,5 +201,59 @@ describe("state-store", () => {
 
     // After TTL expiry should return false.
     assert.equal(store.hasRecentAntigravityInput(convKey, hash, now + ttlMs + 1, ttlMs), false);
+  });
+
+  it("defaults Antigravity wakeup dedup TTL to 30 minutes and isolates seen_ files from pending approvals", () => {
+    assert.equal(DEFAULT_ANTIGRAVITY_DEDUP_TTL_MS, 30 * 60 * 1000);
+    const home = makeTmpHome();
+    const store = createPendingStore(home);
+    const now = Date.now();
+    const req = {
+      editor: "antigravity",
+      conversationId: "conv-ttl-30m",
+      workspaceRoot: "c:\\workspace\\demo",
+      cwd: "c:\\workspace\\demo",
+      rawPrompt: "long technical prompt in train.py",
+      invocationNum: 0,
+      modelName: "gemini-pro",
+    };
+    const keys = computeScopeKeys(req);
+    const hash = sha256Tag(req.rawPrompt);
+
+    store.savePending({
+      schemaVersion: SCHEMA_VERSION,
+      id: "seen_rec_1",
+      kind: "antigravity_seen_input",
+      editor: "antigravity",
+      convKey: keys.convKey,
+      wsKey: null,
+      createdAtMs: now,
+      expiresAtMs: now + DEFAULT_ANTIGRAVITY_DEDUP_TTL_MS,
+      rawPrompt: "",
+      rawPromptHash: hash,
+      rewrittenPrompt: "",
+      rewrittenPromptHash: "",
+      rewrittenWithoutExplanations: "",
+      fallbackMarkerId: null,
+    });
+
+    // seen_ files should not inflate active pending approval count.
+    assert.equal(store.countActivePending(now + 1000), 0);
+
+    // Valid at 29 minutes, expired at 30 minutes + 1ms.
+    assert.equal(store.hasRecentAntigravityInput(keys.convKey, hash, now + 29 * 60 * 1000), true);
+    assert.equal(
+      store.hasRecentAntigravityInput(keys.convKey, hash, now + 30 * 60 * 1000 + 1),
+      false
+    );
+
+    // loadPending attaches synthetic antigravity_seen_input while unexpired.
+    const loadedActive = store.loadPending(req, now + 15 * 60 * 1000);
+    assert.equal(
+      loadedActive.some((r) => r.kind === "antigravity_seen_input" && r.rawPromptHash === hash),
+      true
+    );
+    const loadedExpired = store.loadPending(req, now + 30 * 60 * 1000 + 1);
+    assert.equal(loadedExpired.some((r) => r.kind === "antigravity_seen_input"), false);
   });
 });
