@@ -1,11 +1,13 @@
 import { runTurn } from "../core/orchestrator.mjs";
 import { redactSecrets } from "../core/redactor.mjs";
+import { createCircuitStore } from "../adapters/circuit-store.mjs";
 import { copyToClipboard } from "../adapters/clipboard-win.mjs";
 import { appendErrorLog, loadRuntimeConfig } from "../adapters/config.mjs";
 import { encodeAntigravityOutput, parseAntigravityInput } from "../adapters/editor-antigravity.mjs";
 import { checkLockout } from "../adapters/lockout.mjs";
 import { callOllamaChat } from "../adapters/ollama-client.mjs";
 import { computeScopeKeys, createPendingStore } from "../adapters/state-store.mjs";
+import { appendTelemetryEvent } from "../adapters/telemetry-store.mjs";
 import { collectWorkspaceContext } from "../adapters/workspace-context.mjs";
 import { sha256Tag } from "../core/types.mjs";
 import { normalizeExact } from "../core/similarity.mjs";
@@ -37,6 +39,14 @@ process.stdin.on("end", async () => {
       process.exit(0);
     }
 
+    const circuitStore = config.circuitBreakerEnabled
+      ? createCircuitStore(config.homeDir, {
+          failureThreshold: config.cbFailureThreshold,
+          cooldownMs: config.cbCooldownMs,
+          probeLeaseMs: config.cbProbeLeaseMs,
+        })
+      : null;
+
     const action = await runTurn(request, {
       nowMs: () => Date.now(),
       getConfig: () => config,
@@ -49,7 +59,13 @@ process.stdin.on("end", async () => {
           maxChars: config.contextMaxChars,
         }),
       checkLockout: () => checkLockout(config),
-      callOllama: (body) => callOllamaChat(config, body),
+      callOllama: (body, callOpts) =>
+        callOllamaChat(config, body, { ...callOpts, circuitStore }),
+      recordMetric: (ev) => {
+        if (config.telemetryEnabled) {
+          appendTelemetryEvent(config.homeDir, ev, { maxBytes: config.metricsMaxBytes });
+        }
+      },
       copyClipboard: (text) =>
         config.clipboardEnabled
           ? copyToClipboard(text)
@@ -84,6 +100,13 @@ process.stdin.on("end", async () => {
         hook: "antigravity",
         error: redactSecrets(err?.stack || err?.message || String(err)),
       });
+      if (process.env.PROMPT_TRANSLATOR_DISABLE_TELEMETRY !== "1") {
+        appendTelemetryEvent(homeDir, {
+          editor: "antigravity",
+          outcome: "error",
+          code: "hook_exception",
+        });
+      }
     }
     process.stdout.write("{}\n");
   }

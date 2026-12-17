@@ -235,6 +235,41 @@ describe("prompt-contract", () => {
     assert.ok(rejected.reason.includes("done_reason=length"));
   });
 
+  it("omits inline parenthetical explanations in backend_silent mode while preserving verbatim invariants", () => {
+    const raw = "/plan fix generalization in @train.py\n```py\nx = 1\n```";
+    const parsed = parsePrompt(raw);
+    const req = buildOllamaChatRequest({
+      parsedPrompt: parsed,
+      workspaceContext: null,
+      model: "qwen4-35b-a3b:iq4xs",
+      mode: "backend_silent",
+    });
+
+    assert.equal(req.format.required.includes("introducedTerms"), false);
+    assert.ok(req.messages[0].content.includes("Do NOT add parenthetical"));
+
+    const res = validateAndRepairTranslation(
+      JSON.stringify({
+        needsTranslation: true,
+        needsUserReview: false,
+        reviewReason: "Backend rewrite",
+        style: "concise",
+        rewrittenPrompt: "Reduce overfitting in @train.py.\n[[CODE_BLOCK_1]]",
+        introducedTerms: [{ term: "overfitting", explanation: "memorizing training data" }],
+        ambiguities: [],
+      }),
+      parsed,
+      null,
+      { mode: "backend_silent" }
+    );
+
+    assert.equal(res.ok, true);
+    assert.ok(res.translation.rewrittenPrompt.startsWith("/plan "));
+    assert.ok(res.translation.rewrittenPrompt.includes("```py\nx = 1\n```"));
+    assert.ok(!res.translation.rewrittenPrompt.includes("memorizing training data"));
+    assert.deepEqual(res.translation.introducedTerms, []);
+  });
+
   it("rejects refusals and invalid JSON", () => {
     const parsed = parsePrompt("make training generalize better");
     assert.equal(validateAndRepairTranslation("not json at all", parsed, null).ok, false);

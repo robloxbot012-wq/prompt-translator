@@ -5,16 +5,26 @@ import { join } from "node:path";
 import { evaluateGate } from "../core/gate.mjs";
 import { runTurn } from "../core/orchestrator.mjs";
 import { parsePrompt } from "../core/prompt-parser.mjs";
+import { createCircuitStore } from "../adapters/circuit-store.mjs";
 import { copyToClipboard } from "../adapters/clipboard-win.mjs";
-import { loadRuntimeConfig, updateUserConfig } from "../adapters/config.mjs";
+import {
+  loadRuntimeConfig,
+  updateUserConfig,
+  validateRuntimeConfig,
+} from "../adapters/config.mjs";
+import { runEvalSuite } from "../adapters/eval-runner.mjs";
 import {
   inspectInstallStatus,
   installHooks,
   uninstallHooks,
 } from "../adapters/installer.mjs";
 import { checkLockout, httpJson } from "../adapters/lockout.mjs";
-import { callOllamaChat, resolveOllamaEndpoint } from "../adapters/ollama-client.mjs";
+import {
+  callOllamaChat,
+  resolveOllamaEndpoints,
+} from "../adapters/ollama-client.mjs";
 import { computeScopeKeys, createPendingStore } from "../adapters/state-store.mjs";
+import { readTelemetrySummary } from "../adapters/telemetry-store.mjs";
 import { collectWorkspaceContext } from "../adapters/workspace-context.mjs";
 
 function parseArgs(argv) {
@@ -42,6 +52,7 @@ function testHookCommandViaCmd(command, stdinObj, cwd) {
   return new Promise((resolvePromise) => {
     const child = spawn("cmd.exe", ["/d", "/c", command], {
       cwd,
+      env: { ...process.env, PROMPT_TRANSLATOR_DISABLE_TELEMETRY: "1" },
       windowsHide: true,
       windowsVerbatimArguments: true,
     });
@@ -72,11 +83,17 @@ function testHookCommandViaCmd(command, stdinObj, cwd) {
   });
 }
 
-async function runDoctor({ checkClipboard }) {
+async function runDoctor({ checkClipboard, fix = false }) {
   const cfg = loadRuntimeConfig();
   const status = inspectInstallStatus();
   const store = createPendingStore(cfg.homeDir);
+  const circuitStore = createCircuitStore(cfg.homeDir, {
+    failureThreshold: cfg.cbFailureThreshold,
+    cooldownMs: cfg.cbCooldownMs,
+    probeLeaseMs: cfg.cbProbeLeaseMs,
+  });
   const checks = [];
+  const remediations = [];
 
   const major = Number(process.versions.node.split(".")[0]);
   checks.push({
@@ -84,6 +101,20 @@ async function runDoctor({ checkClipboard }) {
     ok: major >= 22,
     detail: `v${process.versions.node} at ${process.execPath}`,
   });
+
+  const cfgValidation = validateRuntimeConfig(cfg);
+  checks.push({
+    name: "config_valid",
+    ok: cfgValidation.ok,
+    detail: cfgValidation.ok
+      ? cfgValidation.warnings.length > 0
+        ? `ok with warnings: ${cfgValidation.warnings.join("; ")}`
+        : `valid (${cfg.configPath})`
+      : cfgValidation.errors.join("; "),
+  });
+  if (!cfgValidation.ok) {
+    remediations.push(`Fix config errors in ${cfg.configPath}: ${cfgValidation.errors.join("; ")}`);
+  }
 
   // Pending directory writability check
   let writable = false;
@@ -137,12 +168,22 @@ async function runDoctor({ checkClipboard }) {
         ? "guard-read-hook.mjs present before prompt-translator"
         : "guard-read-hook.mjs not present",
     });
+    const mcpAndRuleOk = Boolean(status.cursor.mcpInstalled && status.cursor.ruleInstalled);
+    checks.push({
+      name: "cursor_mcp_and_rule",
+      ok: mcpAndRuleOk,
+      detail: `mcpInstalled=${Boolean(status.cursor.mcpInstalled)}; ruleInstalled=${Boolean(status.cursor.ruleInstalled)}`,
+    });
+    if (!mcpAndRuleOk) {
+      remediations.push("Run `npm run install:hooks` to restore Cursor MCP server and rule registration.");
+    }
   } else {
     checks.push({
       name: "cursor_hook_cmd",
       ok: false,
       detail: "Cursor beforeSubmitPrompt hook not installed",
     });
+    remediations.push("Run `npm run install:hooks` to install Cursor beforeSubmitPrompt hook.");
   }
 
   // Lockout check (never calls /api/chat)
@@ -153,20 +194,26 @@ async function runDoctor({ checkClipboard }) {
     detail: lockout.locked ? `locked (${lockout.code}): ${lockout.reason}` : "unlocked",
   });
 
+  let ollamaHealthy = false;
   if (!lockout.locked) {
-    const endpoint = await resolveOllamaEndpoint(cfg);
-    if (endpoint) {
-      const tags = await httpJson(`${endpoint.baseUrl}/api/tags`, {
-        headers: endpoint.headers,
+    const endpoints = await resolveOllamaEndpoints(cfg, { probeRemote: true });
+    if (endpoints.length > 0) {
+      const primary = endpoints[0];
+      const tags = await httpJson(`${primary.baseUrl}/api/tags`, {
+        headers: primary.headers,
         timeoutMs: 1200,
       });
       const models = Array.isArray(tags.json?.models) ? tags.json.models.map((m) => m.name) : [];
       const hasModel = models.some((m) => m === cfg.model || m.startsWith(`${cfg.model}:`));
+      ollamaHealthy = Boolean(tags.ok && hasModel);
       checks.push({
         name: "ollama_endpoint",
         ok: tags.ok,
-        detail: `${endpoint.mode} (${endpoint.baseUrl}); model=${cfg.model}; found=${hasModel}`,
+        detail: `${primary.mode} (${primary.baseUrl}); candidates=${endpoints.length}; model=${cfg.model}; found=${hasModel}`,
       });
+      if (!hasModel && tags.ok) {
+        remediations.push(`Pull or configure model "${cfg.model}" on ${primary.baseUrl}.`);
+      }
     } else {
       checks.push({
         name: "ollama_endpoint",
@@ -174,6 +221,31 @@ async function runDoctor({ checkClipboard }) {
         detail: "no Ollama endpoint reachable right now (zero-key fallback active)",
       });
     }
+  }
+
+  // Circuit breaker state check (+ safe --fix reset when live Ollama is healthy)
+  let cbState = circuitStore.load(Date.now());
+  let circuitBreakerReset = false;
+  if (fix && cbState.status !== "closed" && ollamaHealthy) {
+    cbState = circuitStore.reset(Date.now());
+    circuitBreakerReset = true;
+  }
+  const cbHealthy = cbState.status === "closed";
+  checks.push({
+    name: "circuit_breaker",
+    ok: cbHealthy,
+    detail: cbHealthy
+      ? circuitBreakerReset
+        ? "closed (reset by --fix after verifying Ollama health)"
+        : "closed (failures=0)"
+      : `${cbState.status} (failures=${cbState.consecutiveFailures}, lastCode=${cbState.lastFailureCode || "none"}, host=${cbState.lastFailureHost || "none"})`,
+  });
+  if (!cbHealthy) {
+    remediations.push(
+      ollamaHealthy
+        ? "Run `npm run doctor -- --fix` to reset the open circuit breaker."
+        : "Restore local/LAN Ollama reachability; the circuit breaker will auto-probe after cooldown."
+    );
   }
 
   // Clipboard tools check
@@ -202,11 +274,17 @@ async function runDoctor({ checkClipboard }) {
     } catch {}
   }
 
+  const telemetry = readTelemetrySummary(cfg.homeDir, { windowLimit: 200 });
+
   return {
     ok: checks.every((c) => c.ok),
     enabled: cfg.enabled,
     activePendingCount: store.countActivePending(),
+    circuitBreaker: cbState,
+    circuitBreakerReset,
+    telemetry,
     checks,
+    remediations,
     recentErrors,
   };
 }
@@ -230,6 +308,7 @@ async function runTranslateCli(promptText, flags, values) {
     invocationNum: 0,
     modelName: "cli",
     forceTranslate: flags.has("force"),
+    previewExplanations: !flags.has("silent-backend"),
   };
 
   const parsed = parsePrompt(promptText);
@@ -313,9 +392,35 @@ async function main() {
   }
 
   if (command === "doctor") {
-    const report = await runDoctor({ checkClipboard: flags.has("check-clipboard") });
+    const report = await runDoctor({
+      checkClipboard: flags.has("check-clipboard"),
+      fix: flags.has("fix"),
+    });
     console.log(JSON.stringify(report, null, 2));
     process.exitCode = report.ok ? 0 : 1;
+    return;
+  }
+
+  if (command === "eval") {
+    const cfg = loadRuntimeConfig();
+    const limitVal = values.has("limit") ? Number(values.get("limit")) : undefined;
+    const res = await runEvalSuite({
+      config: cfg,
+      fixturesPath: values.get("fixtures") || undefined,
+      dryRun: flags.has("dry-run"),
+      limit: Number.isFinite(limitVal) && limitVal > 0 ? limitVal : undefined,
+      category: values.get("category") || undefined,
+      outDir: values.get("out") || undefined,
+    });
+    if (jsonOut) {
+      console.log(JSON.stringify(res.summary, null, 2));
+    } else {
+      console.log(res.markdown);
+      if (res.jsonPath) {
+        console.log(`Saved JSON: ${res.jsonPath}`);
+        console.log(`Saved Markdown: ${res.mdPath}`);
+      }
+    }
     return;
   }
 
@@ -341,7 +446,7 @@ async function main() {
   }
 
   console.log(
-    "Commands: install | uninstall | enable | disable | status | doctor | translate \"<prompt>\""
+    "Commands: install | uninstall | enable | disable | status | doctor [--fix] | eval [--dry-run] [--limit N] [--category C] [--out dir] [--json] | translate \"<prompt>\""
   );
 }
 

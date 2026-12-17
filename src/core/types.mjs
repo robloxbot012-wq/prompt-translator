@@ -18,6 +18,13 @@ export const DEFAULT_OLLAMA_TIMEOUT_MS = 28_000;
 export const DEFAULT_OLLAMA_CONNECT_MS = 3_000;
 export const DEFAULT_OLLAMA_STALL_MS = 12_000;
 export const DEFAULT_AUTO_APPLY_MAX_WORDS = 50;
+export const DEFAULT_CB_FAILURE_THRESHOLD = 3;
+export const DEFAULT_CB_COOLDOWN_MS = 60_000;
+export const DEFAULT_CB_PROBE_LEASE_MS = 32_000;
+export const DEFAULT_MIN_RETRY_BUDGET_MS = 4_000;
+export const DEFAULT_MIN_ATTEMPT_BUDGET_MS = 1_500;
+export const DEFAULT_METRICS_MAX_BYTES = 512 * 1024;
+export const DEFAULT_METRICS_KEEP_LINES = 500;
 
 export const CURSOR_FALLBACK_SENTINEL = "[Prompt Translator Fallback | Local qwen4 unavailable]";
 export const CURSOR_HOOK_MARKER = "--prompt-translator-hook";

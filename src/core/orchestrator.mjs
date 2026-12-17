@@ -9,7 +9,13 @@ import {
 } from "./prompt-contract.mjs";
 import { renderAutoApplyPreview, renderCursorFallbackMessage, renderPausePreview } from "./renderer.mjs";
 import { normalizeExact } from "./similarity.mjs";
-import { SCHEMA_VERSION, sha256Tag } from "./types.mjs";
+import { buildTelemetryEvent } from "./telemetry.mjs";
+import {
+  DEFAULT_MIN_RETRY_BUDGET_MS,
+  DEFAULT_OLLAMA_TIMEOUT_MS,
+  SCHEMA_VERSION,
+  sha256Tag,
+} from "./types.mjs";
 
 export const DEFAULT_DEDUP_TTL_MS = 30 * 60 * 1000;
 export const SHORT_CONVERSATIONAL_MAX_WORDS = 14;
@@ -94,6 +100,31 @@ export async function runTurn(request, ports) {
   const nowMs = ports.nowMs();
   const config = ports.getConfig();
   const parsed = parsePrompt(request.rawPrompt);
+  const translationMode =
+    config.reviewMode === "never" && !request.previewExplanations
+      ? "backend_silent"
+      : "review_preview";
+
+  const emitMetric = (outcome, extra = {}) => {
+    if (typeof ports.recordMetric !== "function") return;
+    try {
+      ports.recordMetric(
+        buildTelemetryEvent(
+          {
+            editor: request.editor,
+            outcome,
+            model: extra.model ?? config.model ?? null,
+            promptLen: request.rawPrompt ? request.rawPrompt.length : 0,
+            mode: translationMode,
+            ...extra,
+          },
+          new Date(ports.nowMs()).toISOString()
+        )
+      );
+    } catch {
+      // Fail-open: telemetry must never break a turn.
+    }
+  };
 
   if (request.editor === "antigravity" && request.invocationNum !== 0) {
     return { kind: "pass_through", reason: "non_zero_invocation" };
@@ -345,44 +376,130 @@ export async function runTurn(request, ports) {
 
   const lockout = await ports.checkLockout();
   if (lockout.locked) {
-    return buildFallbackAction(
-      lockout.code || "locked_out",
-      lockout.reason || "Local qwen4 is locked out"
-    );
+    const code = lockout.code || "locked_out";
+    emitMetric("fallback", { code, elapsedMs: Math.max(0, ports.nowMs() - nowMs) });
+    return buildFallbackAction(code, lockout.reason || "Local qwen4 is locked out");
   }
 
   const reqBody = buildOllamaChatRequest({
     parsedPrompt: parsed,
     workspaceContext,
     model: config.model,
+    mode: translationMode,
   });
 
   const startMs = ports.nowMs();
-  const backend = await ports.callOllama(reqBody);
+  const hardTimeoutMs = Number(config.ollamaTimeoutMs) > 0 ? Number(config.ollamaTimeoutMs) : DEFAULT_OLLAMA_TIMEOUT_MS;
+  const deadlineMs = startMs + hardTimeoutMs;
+  const minRetryBudgetMs =
+    Number(config.minRetryBudgetMs) >= 500 ? Number(config.minRetryBudgetMs) : DEFAULT_MIN_RETRY_BUDGET_MS;
+
+  let backend = await ports.callOllama(reqBody, { deadlineMs });
+  let retried = Boolean(backend?.retried);
   if (!backend.ok) {
+    emitMetric("fallback", {
+      code: backend.code,
+      endpointMode: backend.endpointMode || null,
+      host: backend.host || null,
+      elapsedMs: backend.elapsedMs || Math.max(1, ports.nowMs() - startMs),
+      circuitState: backend.circuitState || null,
+      retried,
+    });
     return buildFallbackAction(backend.code, backend.reason);
   }
 
-  const validated = validateAndRepairTranslation(
+  let validated = validateAndRepairTranslation(
     backend.content,
     parsed,
     workspaceContext,
     {
       autoApplyMaxWords: config.autoApplyMaxWords,
       doneReason: backend.doneReason || null,
+      mode: translationMode,
     }
   );
+
+  // Single bounded semantic retry on invalid_output when time budget allows and no prior retry occurred.
+  if (!validated.ok && validated.code === "invalid_output" && !retried) {
+    const remainingBudgetMs = deadlineMs - ports.nowMs();
+    if (remainingBudgetMs >= minRetryBudgetMs) {
+      retried = true;
+      const prevPredict = reqBody.options?.num_predict || 1024;
+      const bumpedPredict =
+        backend.doneReason === "length" ? Math.min(2560, prevPredict + 512) : prevPredict;
+      const retryBody = buildOllamaChatRequest({
+        parsedPrompt: parsed,
+        workspaceContext,
+        model: config.model,
+        mode: translationMode,
+        schemaFormat: "json",
+        numPredict: bumpedPredict,
+      });
+      const retryRes = await ports.callOllama(retryBody, {
+        deadlineMs,
+        excludeHosts: backend.host ? [backend.host] : [],
+      });
+      if (retryRes.ok) {
+        backend = {
+          ...retryRes,
+          elapsedMs: Math.max(1, ports.nowMs() - startMs),
+          retried: true,
+        };
+        validated = validateAndRepairTranslation(
+          backend.content,
+          parsed,
+          workspaceContext,
+          {
+            autoApplyMaxWords: config.autoApplyMaxWords,
+            doneReason: backend.doneReason || null,
+            mode: translationMode,
+          }
+        );
+      }
+    }
+  }
+
   if (!validated.ok) {
+    emitMetric("fallback", {
+      code: validated.code,
+      endpointMode: backend.endpointMode || null,
+      host: backend.host || null,
+      model: backend.model || config.model,
+      elapsedMs: backend.elapsedMs || Math.max(1, ports.nowMs() - startMs),
+      doneReason: backend.doneReason || null,
+      circuitState: backend.circuitState || null,
+      retried,
+    });
     return buildFallbackAction(validated.code, validated.reason);
   }
 
   const { translation } = validated;
   if (!translation.needsTranslation) {
     recordAntigravitySeen();
+    emitMetric("pass_through", {
+      code: "ai_no_translation_needed",
+      endpointMode: backend.endpointMode || null,
+      host: backend.host || null,
+      model: backend.model || config.model,
+      elapsedMs: backend.elapsedMs || Math.max(1, ports.nowMs() - startMs),
+      doneReason: backend.doneReason || null,
+      circuitState: backend.circuitState || null,
+      retried,
+    });
     return { kind: "pass_through", reason: "ai_no_translation_needed" };
   }
   if (translation.unchanged) {
     recordAntigravitySeen();
+    emitMetric("pass_through", {
+      code: "unchanged_prompt",
+      endpointMode: backend.endpointMode || null,
+      host: backend.host || null,
+      model: backend.model || config.model,
+      elapsedMs: backend.elapsedMs || Math.max(1, ports.nowMs() - startMs),
+      doneReason: backend.doneReason || null,
+      circuitState: backend.circuitState || null,
+      retried,
+    });
     return { kind: "pass_through", reason: "unchanged_prompt" };
   }
 
@@ -419,6 +536,17 @@ export async function runTurn(request, ports) {
       });
     }
     recordAntigravitySeen();
+    emitMetric("auto_apply", {
+      code: "ok",
+      endpointMode: backend.endpointMode || "local",
+      host: backend.host || null,
+      model: backend.model || config.model,
+      elapsedMs: latencyMs,
+      outputLen: translation.rewrittenPrompt.length,
+      doneReason: backend.doneReason || null,
+      circuitState: backend.circuitState || null,
+      retried,
+    });
     return {
       kind: "auto_apply_translation",
       translation,
@@ -427,6 +555,11 @@ export async function runTurn(request, ports) {
       previewPlainText: autoRendered.plainText,
       model: backend.model || config.model,
       endpointMode: backend.endpointMode || "local",
+      host: backend.host || null,
+      doneReason: backend.doneReason || null,
+      circuitState: backend.circuitState || null,
+      retried,
+      translationMode,
       latencyMs,
     };
   }
@@ -462,6 +595,18 @@ export async function runTurn(request, ports) {
     latencyMs,
   });
 
+  emitMetric("pause_preview", {
+    code: "ok",
+    endpointMode: backend.endpointMode || "local",
+    host: backend.host || null,
+    model: backend.model || config.model,
+    elapsedMs: latencyMs,
+    outputLen: translation.rewrittenPrompt.length,
+    doneReason: backend.doneReason || null,
+    circuitState: backend.circuitState || null,
+    retried,
+  });
+
   return {
     kind: "pause_with_preview",
     translation,
@@ -470,6 +615,11 @@ export async function runTurn(request, ports) {
     previewPlainText: rendered.plainText,
     model: backend.model || config.model,
     endpointMode: backend.endpointMode || "local",
+    host: backend.host || null,
+    doneReason: backend.doneReason || null,
+    circuitState: backend.circuitState || null,
+    retried,
+    translationMode,
     latencyMs,
   };
 }

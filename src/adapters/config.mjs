@@ -11,9 +11,14 @@ import { dirname, join, resolve } from "node:path";
 import os from "node:os";
 import {
   DEFAULT_AUTO_APPLY_MAX_WORDS,
+  DEFAULT_CB_COOLDOWN_MS,
+  DEFAULT_CB_FAILURE_THRESHOLD,
+  DEFAULT_CB_PROBE_LEASE_MS,
   DEFAULT_CONTEXT_BUDGET_MS,
   DEFAULT_CONTEXT_MAX_CHARS,
   DEFAULT_LAN_HOSTS,
+  DEFAULT_METRICS_MAX_BYTES,
+  DEFAULT_MIN_RETRY_BUDGET_MS,
   DEFAULT_MODEL,
   DEFAULT_MONITOR_PORT,
   DEFAULT_OLLAMA_PORT,
@@ -93,6 +98,13 @@ export function getDefaultUserConfig() {
     autoApplyMaxWords: DEFAULT_AUTO_APPLY_MAX_WORDS,
     antigravityPauseStepType: "systemMessage",
     clipboardEnabled: true,
+    circuitBreakerEnabled: true,
+    cbFailureThreshold: DEFAULT_CB_FAILURE_THRESHOLD,
+    cbCooldownMs: DEFAULT_CB_COOLDOWN_MS,
+    cbProbeLeaseMs: DEFAULT_CB_PROBE_LEASE_MS,
+    minRetryBudgetMs: DEFAULT_MIN_RETRY_BUDGET_MS,
+    telemetryEnabled: true,
+    metricsMaxBytes: DEFAULT_METRICS_MAX_BYTES,
   };
 }
 
@@ -220,8 +232,71 @@ export function loadRuntimeConfig(opts = {}) {
     antigravityPauseStepType:
       userCfg.antigravityPauseStepType === "errorMessage" ? "errorMessage" : "systemMessage",
     clipboardEnabled: userCfg.clipboardEnabled !== false,
+    circuitBreakerEnabled:
+      process.env.PROMPT_TRANSLATOR_DISABLE_CIRCUIT_BREAKER === "1"
+        ? false
+        : userCfg.circuitBreakerEnabled !== false,
+    cbFailureThreshold:
+      Number(userCfg.cbFailureThreshold) > 0
+        ? Math.floor(Number(userCfg.cbFailureThreshold))
+        : DEFAULT_CB_FAILURE_THRESHOLD,
+    cbCooldownMs:
+      Number(userCfg.cbCooldownMs) >= 1000
+        ? Number(userCfg.cbCooldownMs)
+        : DEFAULT_CB_COOLDOWN_MS,
+    cbProbeLeaseMs:
+      Number(userCfg.cbProbeLeaseMs) >= 1000
+        ? Number(userCfg.cbProbeLeaseMs)
+        : DEFAULT_CB_PROBE_LEASE_MS,
+    minRetryBudgetMs:
+      Number(userCfg.minRetryBudgetMs) >= 500
+        ? Number(userCfg.minRetryBudgetMs)
+        : DEFAULT_MIN_RETRY_BUDGET_MS,
+    telemetryEnabled:
+      process.env.PROMPT_TRANSLATOR_DISABLE_TELEMETRY === "1"
+        ? false
+        : userCfg.telemetryEnabled !== false,
+    metricsMaxBytes:
+      Number(userCfg.metricsMaxBytes) >= 4096
+        ? Number(userCfg.metricsMaxBytes)
+        : DEFAULT_METRICS_MAX_BYTES,
     userConfigRaw: { ...defaults, ...userCfg },
   };
+}
+
+/**
+ * Validate runtime config fields for doctor diagnostics.
+ * @param {ReturnType<typeof loadRuntimeConfig>} cfg
+ * @returns {{ ok: boolean, errors: string[], warnings: string[] }}
+ */
+export function validateRuntimeConfig(cfg) {
+  const errors = [];
+  const warnings = [];
+  if (!cfg || typeof cfg !== "object") {
+    return { ok: false, errors: ["Runtime config is missing"], warnings };
+  }
+  if (!cfg.model || typeof cfg.model !== "string") {
+    errors.push("Missing model name");
+  }
+  if (!Array.isArray(cfg.hosts) || (cfg.hosts.length === 0 && !cfg.directOllamaUrl && !cfg.remote)) {
+    errors.push("No Ollama hosts, directOllamaUrl, or remote gateway configured");
+  }
+  if (!Number.isFinite(cfg.ollamaTimeoutMs) || cfg.ollamaTimeoutMs < 2000) {
+    errors.push(`ollamaTimeoutMs is too low (${cfg.ollamaTimeoutMs})`);
+  } else if (cfg.ollamaTimeoutMs > 33_000) {
+    warnings.push(`ollamaTimeoutMs (${cfg.ollamaTimeoutMs}ms) is close to or above the 35s hook timeout`);
+  }
+  if (cfg.configPath && existsSync(cfg.configPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(cfg.configPath, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        errors.push(`Config file is not a JSON object: ${cfg.configPath}`);
+      }
+    } catch (err) {
+      errors.push(`Config file contains invalid JSON: ${err?.message || String(err)}`);
+    }
+  }
+  return { ok: errors.length === 0, errors, warnings };
 }
 
 /**
